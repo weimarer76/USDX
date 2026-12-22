@@ -70,8 +70,10 @@ type
       constructor Create; override;
       function ParseInput(PressedKey: cardinal; CharCode: UCS4Char; PressedDown: boolean): boolean; override;
       procedure OnShow; override;
+      // YesText/NoText: language IDs of the button labels ('' = Yes/No)
       procedure ShowPopup(const Msg: UTF8String; Handler: TPopupCheckHandler;
-          HandlerData: Pointer; DefaultValue: boolean = false);
+          HandlerData: Pointer; DefaultValue: boolean = false;
+          const YesText: UTF8String = ''; const NoText: UTF8String = '');
       function Draw: boolean; override;
   end;
 
@@ -146,7 +148,8 @@ type
       function ParseInput(PressedKey: cardinal; CharCode: UCS4Char; PressedDown: boolean): boolean; override;
       procedure OnShow; override;
       procedure OnHide; override;
-      procedure ShowPopup(const Msg: UTF8String);
+      // ShowButton = false: a message the user cannot confirm (Esc/Enter still close it)
+      procedure ShowPopup(const Msg: UTF8String; ShowButton: boolean = true);
       function Draw: boolean; override;
   end;
 
@@ -376,7 +379,8 @@ begin
 end;
 
 procedure TScreenPopupCheck.ShowPopup(const Msg: UTF8String; Handler: TPopupCheckHandler;
-    HandlerData: Pointer; DefaultValue: boolean);
+    HandlerData: Pointer; DefaultValue: boolean;
+    const YesText: UTF8String; const NoText: UTF8String);
 begin
   if (DefaultValue) then
     Interaction := 0
@@ -391,8 +395,14 @@ begin
   Button[0].Visible := true;
   Button[1].Visible := true;
 
-  Button[0].Text[0].Text := Language.Translate('SONG_MENU_YES');
-  Button[1].Text[0].Text := Language.Translate('SONG_MENU_NO');
+  if (YesText <> '') then
+    Button[0].Text[0].Text := Language.Translate(YesText)
+  else
+    Button[0].Text[0].Text := Language.Translate('SONG_MENU_YES');
+  if (NoText <> '') then
+    Button[1].Text[0].Text := Language.Translate(NoText)
+  else
+    Button[1].Text[0].Text := Language.Translate('SONG_MENU_NO');
 
   Background.OnShow
 end;
@@ -1517,7 +1527,7 @@ procedure TScreenPopup.OnHide;
 begin
 end;
 
-procedure TScreenPopup.ShowPopup(const Msg: UTF8String);
+procedure TScreenPopup.ShowPopup(const Msg: UTF8String; ShowButton: boolean);
 begin
   Interaction := 0; //Reset Interaction
   Visible := true;  //Set Visible
@@ -1538,7 +1548,7 @@ begin
   Text[0].Size := Theme.ErrorPopup.TextError.Size;
   Text[0].Text := msg;
 
-  Button[0].Visible := true;
+  Button[0].Visible := ShowButton;
 
   Button[0].Text[0].Text := 'OK';
 end;

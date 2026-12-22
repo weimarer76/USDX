@@ -128,6 +128,7 @@ type
 
       AudioFormat:     TAudioFormatInfo; // capture format info (e.g. 44.1kHz SInt16 stereo)
       CaptureChannel:  array of TCaptureBuffer; // sound-buffer references used for mono or stereo channel's capture data
+      StartFailed:     boolean; // true if CaptureStart could not open this (used) device
       ChannelName:     array of UTF8String; // optional channel names from the driver (e.g. ASIO), '' or missing if unknown
       LastError:       UTF8String; // reason of the last failed Start(), shown to the user
 
@@ -183,6 +184,24 @@ type
       function CheckPlayersConfig(PlayerCount: cardinal): integer; overload;
 
       {**
+       * Tries to open every device whose start failed in CaptureStart again.
+       * Returns true if all devices are open now.
+       *}
+      function RetryFailedDevices: boolean;
+
+      {**
+       * Returns the (1-based) numbers of the players 1 to PlayerCount whose
+       * device could not be opened by CaptureStart or RetryFailedDevices.
+       *}
+      function GetPlayersWithFailedDevices(PlayerCount: cardinal): TIntegerDynArray;
+
+      {**
+       * Returns the names (and errors) of the devices that could not be
+       * opened, e.g. '"Mic A" (Device unavailable), "Mic B"', or '' if none.
+       *}
+      function GetFailedDevicesText: UTF8String;
+
+      {**
        * Handle microphone input
        *}
       procedure HandleMicrophoneData(Buffer: PByteArray; Size: integer;
@@ -226,8 +245,6 @@ type
 implementation
 
 uses
-  UGraphic,
-  ULanguage,
   ULog,
   UNote;
 
@@ -926,6 +943,88 @@ begin
   Result := CheckPlayersConfig(PlayerCount, PlayerState);
 end;
 
+function TAudioInputProcessor.RetryFailedDevices: boolean;
+var
+  DeviceIndex: integer;
+  Device: TAudioInputDevice;
+begin
+  Result := true;
+  for DeviceIndex := 0 to High(DeviceList) do
+  begin
+    Device := DeviceList[DeviceIndex];
+    if not assigned(Device) or not Device.StartFailed then
+      continue;
+
+    // the capture buffers are still linked by CaptureStart, only reopen the device
+    Device.LastError := '';
+    Device.StartFailed := not Device.Start();
+    if Device.StartFailed then
+    begin
+      Log.LogWarn('Retry failed for input device "' + Device.Name + '": ' + Device.LastError, 'TAudioInputProcessor.RetryFailedDevices');
+      Result := false;
+    end
+    else
+      Log.LogStatus('Retry succeeded for input device "' + Device.Name + '"', 'TAudioInputProcessor.RetryFailedDevices');
+  end;
+end;
+
+function TAudioInputProcessor.GetPlayersWithFailedDevices(PlayerCount: cardinal): TIntegerDynArray;
+var
+  DeviceIndex: integer;
+  ChannelIndex: integer;
+  PlayerIndex: integer;
+  Device: TAudioInputDevice;
+  DeviceCfg: PInputDeviceConfig;
+  PlayerFailed: TBooleanDynArray;
+begin
+  Result := nil;
+  SetLength(PlayerFailed, PlayerCount);
+
+  for DeviceIndex := 0 to High(DeviceList) do
+  begin
+    Device := DeviceList[DeviceIndex];
+    if not assigned(Device) or not Device.StartFailed then
+      continue;
+
+    DeviceCfg := @Ini.InputDeviceConfig[Device.CfgIndex];
+    for ChannelIndex := 0 to High(DeviceCfg.ChannelToPlayerMap) do
+    begin
+      PlayerIndex := DeviceCfg.ChannelToPlayerMap[ChannelIndex] - 1;
+      if (PlayerIndex >= 0) and (PlayerIndex < integer(PlayerCount)) then
+        PlayerFailed[PlayerIndex] := true;
+    end;
+  end;
+
+  for PlayerIndex := 0 to High(PlayerFailed) do
+  begin
+    if PlayerFailed[PlayerIndex] then
+    begin
+      SetLength(Result, Length(Result) + 1);
+      Result[High(Result)] := PlayerIndex + 1;
+    end;
+  end;
+end;
+
+function TAudioInputProcessor.GetFailedDevicesText: UTF8String;
+var
+  DeviceIndex: integer;
+  Device: TAudioInputDevice;
+begin
+  Result := '';
+  for DeviceIndex := 0 to High(DeviceList) do
+  begin
+    Device := DeviceList[DeviceIndex];
+    if not assigned(Device) or not Device.StartFailed then
+      continue;
+
+    if (Result <> '') then
+      Result := Result + ', ';
+    Result := Result + '"' + Device.Name + '"';
+    if (Device.LastError <> '') then
+      Result := Result + ' (' + Device.LastError + ')';
+  end;
+end;
+
 {*
  * Handles captured microphone input data.
  * Params:
@@ -1100,12 +1199,9 @@ var
   DeviceCfg:    PInputDeviceConfig;
   DeviceUsed:   boolean;
   Player:       integer;
-  FailedDevices: UTF8String;
 begin
   if (Started) then
     CaptureStop();
-
-  FailedDevices := '';
 
   // reset buffers
   for S := 0 to High(AudioInputProcessor.Sound) do
@@ -1120,6 +1216,7 @@ begin
     DeviceCfg := @Ini.InputDeviceConfig[Device.CfgIndex];
 
     DeviceUsed := false;
+    Device.StartFailed := false;
 
     // check if device is used
     for ChannelIndex := 0 to High(DeviceCfg.ChannelToPlayerMap) do
@@ -1140,22 +1237,14 @@ begin
     if (DeviceUsed) then
     begin
       Device.LastError := '';
-      if not Device.Start() then
-      begin
+      Device.StartFailed := not Device.Start();
+      if Device.StartFailed then
         Log.LogError('Could not start "' + Device.Name + '": ' + Device.LastError, 'TAudioInputBase.CaptureStart');
-        if (FailedDevices <> '') then
-          FailedDevices := FailedDevices + ', ';
-        FailedDevices := FailedDevices + '"' + Device.Name + '"';
-        if (Device.LastError <> '') then
-          FailedDevices := FailedDevices + ' (' + Device.LastError + ')';
-      end;
     end;
   end;
 
-  // The other players keep working; tell the user which mic is silent.
-  if (FailedDevices <> '') and assigned(ScreenPopupError) then
-    ScreenPopupError.ShowPopup(Format(Language.Translate('AUDIO_INPUT_ERROR_DEVICE_START'), [FailedDevices]));
-
+  // The other players keep working. The caller tells the user which mic is
+  // silent (see GetFailedDevicesText) or retries (see RetryFailedDevices).
   Started := true;
 end;
 
@@ -1176,6 +1265,7 @@ begin
       continue;
 
     Device.Stop();
+    Device.StartFailed := false;
 
     // disconnect capture buffers
     DeviceCfg := @Ini.InputDeviceConfig[Device.CfgIndex];

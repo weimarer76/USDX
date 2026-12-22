@@ -70,6 +70,13 @@ type
     tbmTotal      // total time
   );
 
+  // retrying microphones that could not be opened before the song starts
+  TMicCheckState = (
+    mcsNone,    // nothing to do, the song runs
+    mcsWaiting, // "please wait" popup is shown, the next retry is due at fMicNextRetryTicks
+    mcsAsking   // retries failed, the Retry/Ignore popup is shown
+  );
+
 type
   TScreenSingController = class(TMenu)
   private
@@ -77,6 +84,14 @@ type
     fCountIn: boolean;
     fStartTime, fFirstNote: real;
 
+    fMicCheckState: TMicCheckState;
+    fMicRetryCount: integer;
+    fMicNextRetryTicks: cardinal;
+
+    procedure StartPlayback;
+    procedure StartMicRetries;
+    procedure UpdateMicRetries;
+    procedure StopMicRetries;
     procedure LoadNextSong();
     procedure SongError();
     procedure ResetLinesAndLyrics();
@@ -221,6 +236,8 @@ uses
 
 const
   MINIMUM_START_TIME = 3;
+  MIC_RETRY_COUNT    = 3;   // retries per round before the user is asked
+  MIC_RETRY_INTERVAL = 500; // ms between two retries
 
 // method for input parsing. if false is returned, getnextwindow
 // should be checked to know the next window to load;
@@ -718,6 +735,7 @@ begin
     Log.LogWarn('No Entry for Help-ID ' + ID, 'ScreenSingController');
 
   FadeOut := false;
+  fMicCheckState := mcsNone;
 
   screenSingViewRef.CloseMessage();
 
@@ -938,6 +956,19 @@ begin
   else
     LyricsState.SetSyncSource(nil);
 
+  // Send Score
+  Act_MD5Song := CurrentSong.MD5;
+
+  // hold the song until the mics that CaptureStart could not open work
+  // or the user ignores them
+  if (Length(AudioInputProcessor.GetPlayersWithFailedDevices(PlayersPlay)) > 0) then
+    StartMicRetries
+  else
+    StartPlayback;
+end;
+
+procedure TScreenSingController.StartPlayback;
+begin
   // start lyrics
   LyricsState.Start(true);
 
@@ -947,12 +978,89 @@ begin
   else
     AudioPlayback.Play();
 
-  // Send Score
-  Act_MD5Song := CurrentSong.MD5;
-
   // start timer
   CountSkipTimeSet;
+end;
 
+procedure OnMicRetryPopup(Value: boolean; Data: Pointer);
+begin
+  if Value then
+    TScreenSingController(Data).StartMicRetries // Retry
+  else
+  begin
+    // Ignore (or Esc): sing without the failed mics
+    TScreenSingController(Data).StopMicRetries;
+    TScreenSingController(Data).StartPlayback;
+  end;
+end;
+
+procedure TScreenSingController.StartMicRetries;
+begin
+  fMicCheckState := mcsWaiting;
+  fMicRetryCount := 0;
+  // the first retry follows after the popup has been drawn
+  fMicNextRetryTicks := SDL_GetTicks() + MIC_RETRY_INTERVAL;
+
+  // no button: there is nothing to confirm, Esc/Enter ignore the failed mics
+  ScreenPopupInfo.ShowPopup(Language.Translate('SING_MIC_OPEN_WAIT'), false);
+end;
+
+procedure TScreenSingController.StopMicRetries;
+begin
+  fMicCheckState := mcsNone;
+end;
+
+procedure TScreenSingController.UpdateMicRetries;
+var
+  FailedPlayers: TIntegerDynArray;
+  PlayerList: UTF8String;
+  I: integer;
+begin
+  if (fMicCheckState <> mcsWaiting) then
+    Exit;
+
+  // wait popup closed with Esc or Enter: sing without the failed mics
+  if not ScreenPopupInfo.Visible then
+  begin
+    StopMicRetries;
+    StartPlayback;
+    Exit;
+  end;
+
+  if (SDL_GetTicks() < fMicNextRetryTicks) then
+    Exit;
+
+  Inc(fMicRetryCount);
+  if AudioInputProcessor.RetryFailedDevices then
+  begin
+    ScreenPopupInfo.Visible := false;
+    StopMicRetries;
+    StartPlayback;
+    Exit;
+  end;
+
+  if (fMicRetryCount < MIC_RETRY_COUNT) then
+  begin
+    fMicNextRetryTicks := SDL_GetTicks() + MIC_RETRY_INTERVAL;
+    Exit;
+  end;
+
+  // still not working: let the user decide
+  FailedPlayers := AudioInputProcessor.GetPlayersWithFailedDevices(PlayersPlay);
+  PlayerList := '';
+  for I := 0 to High(FailedPlayers) do
+  begin
+    if (PlayerList <> '') then
+      PlayerList := PlayerList + ', ';
+    PlayerList := PlayerList + IntToStr(FailedPlayers[I]);
+  end;
+  Log.LogWarn('Microphones still not working: ' + AudioInputProcessor.GetFailedDevicesText,
+      'TScreenSingController.UpdateMicRetries');
+
+  ScreenPopupInfo.Visible := false;
+  fMicCheckState := mcsAsking;
+  ScreenPopupCheck.ShowPopup(Format(Language.Translate('SING_MIC_OPEN_FAILED'), [PlayerList]),
+      OnMicRetryPopup, Pointer(Self), true, 'SING_MIC_RETRY', 'SING_MIC_IGNORE');
 end;
 
 procedure TScreenSingController.SongError();
@@ -1490,6 +1598,8 @@ begin
   V5DuetSixP := false;
   V6DuetSixP := false;
 
+  UpdateMicRetries;
+
   case PlayersPlay of
     1:
     begin
@@ -1616,7 +1726,8 @@ end;
 
 function TScreenSingController.FinishedMusic: boolean;
 begin
-  Result := AudioPlayback.Finished;
+  // while the start is held for the mic retries the music is not playing yet
+  Result := (fMicCheckState = mcsNone) and AudioPlayback.Finished;
 end;
 
 procedure TScreenSingController.Finish;
@@ -1626,6 +1737,15 @@ var
 
 begin
   Log.LogStatus('TScreenSingController.Finish', 'TScreenSingController.Finish');
+
+  // a plugin may end the song while the mic retries still hold its start
+  if (fMicCheckState <> mcsNone) then
+  begin
+    ScreenPopupInfo.Visible := false;
+    ScreenPopupCheck.Visible := false;
+    StopMicRetries;
+  end;
+
   AudioInput.CaptureStop;
   AudioPlayback.Stop;
   AudioPlayback.SetSyncSource(nil);

@@ -5793,6 +5793,10 @@ begin
     ShowInteractiveBackground;
     // user input tracking
     AudioInput.CaptureStart;
+    // the other players keep working; tell the user which mic is silent
+    if (AudioInputProcessor.GetFailedDevicesText <> '') then
+      ScreenPopupError.ShowPopup(Format(Language.Translate('AUDIO_INPUT_ERROR_DEVICE_START'),
+          [AudioInputProcessor.GetFailedDevicesText]));
   end;
 
   // background picture
